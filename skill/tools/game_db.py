@@ -8,6 +8,7 @@ All queries use parameterized SQL templates — no raw SQL generation needed by 
 
 import json
 import logging
+import os
 import re
 import sqlite3
 import sys
@@ -20,7 +21,12 @@ log.setLevel(logging.DEBUG)
 
 # ─── Config ──────────────────────────────────────────────────────────────────
 
-DEFAULT_DB_PATH = Path.home() / '.hermes' / 'data' / 'crimson_desert.db'
+DEFAULT_DB_PATH = Path(
+    os.environ.get(
+        "CRIMSON_DESERT_DB",
+        str(Path.home() / ".hermes" / "data" / "crimson_desert.db"),
+    )
+).expanduser()
 
 ALLOWED_TABLES = {
     "weapons", "weapon_refinement", "armor", "armor_refinement",
@@ -43,8 +49,13 @@ MAX_RAW_RESULTS = 10
 
 def _get_conn(db_path: Optional[str] = None) -> sqlite3.Connection:
     """Get a SQLite connection with row_factory."""
-    path = db_path or str(DEFAULT_DB_PATH)
-    conn = sqlite3.connect(path)
+    path = Path(db_path).expanduser() if db_path else DEFAULT_DB_PATH
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Crimson Desert database not found at {path}. "
+            "Set CRIMSON_DESERT_DB or pass --db /path/to/crimson_desert.db."
+        )
+    conn = sqlite3.connect(str(path))
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
@@ -699,17 +710,27 @@ def _search(conn: sqlite3.Connection, query: str = "", **_) -> str:
 
 
 def _raw_sql(conn: sqlite3.Connection, query: str = "", **_) -> str:
-    """Execute raw SELECT with guardrails."""
-    q = query.strip()
+    """Execute read-only SELECT SQL with table whitelist guardrails."""
+    q = query.strip().rstrip(";")
     if not q.upper().startswith("SELECT"):
         return "Only SELECT queries are allowed."
-    # Table whitelist check
-    for word in re.findall(r'\b\w+\b', q.lower()):
-        if word in ("from", "join"):
-            continue
-    # Enforce LIMIT
+    if ";" in q:
+        return "Multiple SQL statements are not allowed."
+
+    referenced_tables = {
+        match.group(1).strip('"`[]').lower()
+        for match in re.finditer(r"\b(?:FROM|JOIN)\s+([\w\"`\[\].]+)", q, re.IGNORECASE)
+    }
+    normalized_tables = {table.split(".")[-1] for table in referenced_tables}
+    disallowed = sorted(table for table in normalized_tables if table not in ALLOWED_TABLES)
+    if disallowed:
+        return (
+            "Raw SQL can only query approved game-data tables. "
+            f"Blocked table(s): {', '.join(disallowed)}"
+        )
+
     if "LIMIT" not in q.upper():
-        q = q.rstrip(";") + f" LIMIT {MAX_RAW_RESULTS}"
+        q = q + f" LIMIT {MAX_RAW_RESULTS}"
     try:
         rows = _query(conn, q)
         if not rows:
